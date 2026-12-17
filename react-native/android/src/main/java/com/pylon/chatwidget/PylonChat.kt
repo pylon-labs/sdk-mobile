@@ -232,7 +232,6 @@ class PylonChat : FrameLayout {
     }
 
     private fun setupWebView() {
-        WebView.setWebContentsDebuggingEnabled(true)
         webView.fitsSystemWindows = true
         webView.settings.apply {
             javaScriptEnabled = true
