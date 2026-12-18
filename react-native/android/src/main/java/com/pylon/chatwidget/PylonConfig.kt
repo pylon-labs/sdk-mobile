@@ -16,7 +16,7 @@ data class PylonConfig internal constructor(
 ) {
 
     class Builder internal constructor(private val appId: String) {
-        var enableLogging: Boolean = true
+        var enableLogging: Boolean = false
         var primaryColor: String? = null
         var debugMode: Boolean = false
         var widgetBaseUrl: String = DEFAULT_WIDGET_BASE_URL

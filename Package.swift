@@ -15,7 +15,8 @@ let package = Package(
     targets: [
         .target(
             name: "PylonChat",
-            path: "ios/PylonChat"
+            path: "ios/PylonChat",
+            resources: [.copy("PrivacyInfo.xcprivacy")]
         )
     ],
     swiftLanguageVersions: [.v5]

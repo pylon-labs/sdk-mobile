@@ -22,7 +22,7 @@ public struct PylonConfig {
     private static let defaultWidgetBaseUrl = "https://widget.usepylon.com"
 
     public init(appId: String,
-                enableLogging: Bool = true,
+                enableLogging: Bool = false,
                 primaryColor: String? = nil,
                 debugMode: Bool = false,
                 widgetBaseUrl: String? = nil,
@@ -103,7 +103,7 @@ public class Pylon {
     }
 
     public func initialize(appId: String,
-                          enableLogging: Bool = true,
+                          enableLogging: Bool = false,
                           primaryColor: String? = nil,
                           debugMode: Bool = false,
                           widgetBaseUrl: String? = nil,
@@ -278,7 +278,7 @@ public class PylonChatView: UIView {
 
     private func log(_ message: String) {
         if config.enableLogging {
-            NSLog(message)
+            NSLog("%@", message)
         }
     }
 
@@ -336,11 +336,8 @@ public class PylonChatView: UIView {
     }
 
     public override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        log("🔍 PylonChatView.hitTest - point: (\(point.x), \(point.y)), topInset: \(topInset), isChatWindowOpen: \(isChatWindowOpen)")
-
         // If chat window is open, pass all touches to webView
         if isChatWindowOpen {
-            log("✅ Chat is OPEN - passing touches to webView")
             return webView.hitTest(point, with: event)
         }
 
@@ -355,12 +352,10 @@ public class PylonChatView: UIView {
         }
 
         if shouldHandleTap {
-            log("✅ Touch is within interactive bounds (adjusted: \(adjustedPoint)) - passing to webView")
             return webView.hitTest(point, with: event)
         }
 
         // Let touches fall through to views behind this view
-        log("❌ Touch outside interactive area - passing through")
         return nil
     }
 
@@ -412,7 +407,6 @@ public class PylonChatView: UIView {
                     window.pylon = {};
                 }
                 window.pylon.chat_settings = \(chatSettings);
-                console.log("Pylon initialized with:", window.pylon.chat_settings);
             </script>
             <script>
                 (function(){
@@ -426,7 +420,7 @@ public class PylonChatView: UIView {
                         var e=t.createElement("script");
                         e.setAttribute("type","text/javascript");
                         e.setAttribute("async","true");
-                        e.setAttribute("src","\(config.widgetScriptUrl)");
+                        e.setAttribute("src",\(Self.jsonLiteral(config.widgetScriptUrl)));
                         var n=t.getElementsByTagName("script")[0];
                         n.parentNode.insertBefore(e,n)
                     };
@@ -450,40 +444,46 @@ public class PylonChatView: UIView {
     }
 
     private func buildChatSettings() -> String {
-        var fields: [String] = ["app_id: '\(escapeJavaScriptString(config.appId))'"]
-
-        if let primaryColor = config.primaryColor {
-            fields.append("primary_color: '\(escapeJavaScriptString(primaryColor))'")
-        }
-
+        var settings: [String: Any] = ["app_id": config.appId]
+        settings["primary_color"] = config.primaryColor
         if let user = user {
-            fields.append("email: '\(escapeJavaScriptString(user.email))'")
-            fields.append("name: '\(escapeJavaScriptString(user.name))'")
-            if let avatarUrl = user.avatarUrl {
-                fields.append("avatar_url: '\(escapeJavaScriptString(avatarUrl))'")
-            }
-            if let emailHash = user.emailHash {
-                fields.append("email_hash: '\(escapeJavaScriptString(emailHash))'")
-            }
-            if let accountId = user.accountId {
-                fields.append("account_id: '\(escapeJavaScriptString(accountId))'")
-            }
-            if let accountExternalId = user.accountExternalId {
-                fields.append("account_external_id: '\(escapeJavaScriptString(accountExternalId))'")
-            }
+            settings["email"] = user.email
+            settings["name"] = user.name
+            settings["avatar_url"] = user.avatarUrl
+            settings["email_hash"] = user.emailHash
+            settings["account_id"] = user.accountId
+            settings["account_external_id"] = user.accountExternalId
         }
-
-        return "{\n            " + fields.joined(separator: ",\n            ") + "\n        }"
+        return Self.jsonLiteral(settings)
     }
-    
-    private func escapeJavaScriptString(_ string: String) -> String {
-        return string
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "'", with: "\\'")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\n", with: "\\n")
-            .replacingOccurrences(of: "\r", with: "\\r")
-            .replacingOccurrences(of: "\t", with: "\\t")
+
+    /// Encodes a value as a JSON literal that is safe to embed in JavaScript, including inside
+    /// an inline `<script>` block. Values JSON can't represent are encoded as their description.
+    private static func jsonLiteral(_ value: Any) -> String {
+        // Wrapping in an array keeps strings and numbers valid top-level JSON on iOS 13.
+        let wrapped = [jsonCompatible(value)]
+        guard JSONSerialization.isValidJSONObject(wrapped),
+              let data = try? JSONSerialization.data(withJSONObject: wrapped),
+              let json = String(data: data, encoding: .utf8) else {
+            return "null"
+        }
+        return String(json.dropFirst().dropLast())
+            .replacingOccurrences(of: "<", with: "\\u003c")
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+    }
+
+    private static func jsonCompatible(_ value: Any) -> Any {
+        switch value {
+        case let dict as [String: Any]:
+            return dict.mapValues { jsonCompatible($0) }
+        case let array as [Any]:
+            return array.map { jsonCompatible($0) }
+        case is String, is NSNumber, is NSNull:
+            return value
+        default:
+            return String(describing: value)
+        }
     }
 
     private func initializePylon() {
@@ -524,8 +524,6 @@ public class PylonChatView: UIView {
             if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.PylonNative) {
                 window.webkit.messageHandlers.PylonNative.postMessage({type: 'onInitialized'});
             }
-
-            console.log('Pylon initialized with settings:', window.pylon.chat_settings);
         })();
         """
 
@@ -535,13 +533,14 @@ public class PylonChatView: UIView {
     private func findInteractiveElementPosition(selector: String) {
         let js = """
         (function() {
-            var element = document.querySelector('[id="\(selector)"]');
+            var selector = \(Self.jsonLiteral(selector));
+            var element = document.getElementById(selector);
             var rect = element ? element.getBoundingClientRect() : null;
 
             if (rect !== null && rect.width > 0) {
                 window.webkit.messageHandlers.PylonNative.postMessage({
                     type: 'updateInteractiveBounds',
-                    selector: '\(selector)',
+                    selector: selector,
                     left: rect.left,
                     top: rect.top,
                     right: rect.right,
@@ -550,7 +549,7 @@ public class PylonChatView: UIView {
             } else {
                 window.webkit.messageHandlers.PylonNative.postMessage({
                     type: 'updateInteractiveBounds',
-                    selector: '\(selector)',
+                    selector: selector,
                     left: 0,
                     top: 0,
                     right: 0,
@@ -599,57 +598,29 @@ public class PylonChatView: UIView {
     }
 
     public func setNewIssueCustomFields(_ fields: [String: Any]) {
-        let jsObject = buildJavaScriptObject(from: fields)
-        log("📱 Pylon API: setNewIssueCustomFields with object: \(jsObject)")
-        invokePylonCommand("setNewIssueCustomFields", arguments: [jsObject], isJsonObject: true)
+        log("📱 Pylon API: setNewIssueCustomFields() called")
+        invokePylonCommand("setNewIssueCustomFields", arguments: [fields])
     }
 
     public func setTicketFormFields(_ fields: [String: Any]) {
-        let jsObject = buildJavaScriptObject(from: fields)
-        log("📱 Pylon API: setTicketFormFields with object: \(jsObject)")
-        invokePylonCommand("setTicketFormFields", arguments: [jsObject], isJsonObject: true)
-    }
-
-    private func buildJavaScriptObject(from dict: [String: Any]) -> String {
-        let pairs = dict.map { key, value -> String in
-            let jsValue: String
-            if let stringValue = value as? String {
-                // Escape single quotes and newlines in strings
-                let escaped = stringValue
-                    .replacingOccurrences(of: "\\", with: "\\\\")
-                    .replacingOccurrences(of: "'", with: "\\'")
-                    .replacingOccurrences(of: "\n", with: "\\n")
-                    .replacingOccurrences(of: "\r", with: "\\r")
-                jsValue = "'\(escaped)'"
-            } else if let boolValue = value as? Bool {
-                jsValue = boolValue ? "true" : "false"
-            } else if let numberValue = value as? NSNumber {
-                jsValue = "\(numberValue)"
-            } else {
-                // Fallback for other types
-                jsValue = "'\(value)'"
-            }
-            return "\(key): \(jsValue)"
-        }
-        return "{ " + pairs.joined(separator: ", ") + " }"
+        log("📱 Pylon API: setTicketFormFields() called")
+        invokePylonCommand("setTicketFormFields", arguments: [fields])
     }
 
     public func showNewMessage(_ message: String, isHtml: Bool = false) {
-        let escapedMessage = message.replacingOccurrences(of: "'", with: "\\'")
-                                   .replacingOccurrences(of: "\n", with: "\\n")
         if isHtml {
-            invokePylonCommand("showNewMessage", arguments: ["'\(escapedMessage)'", "{ isHtml: true }"])
+            invokePylonCommand("showNewMessage", arguments: [message, ["isHtml": true]])
         } else {
-            invokePylonCommand("showNewMessage", arguments: ["'\(escapedMessage)'"])
+            invokePylonCommand("showNewMessage", arguments: [message])
         }
     }
 
     public func showTicketForm(_ ticketFormSlug: String) {
-        invokePylonCommand("showTicketForm", arguments: ["'\(ticketFormSlug)'"])
+        invokePylonCommand("showTicketForm", arguments: [ticketFormSlug])
     }
 
     public func showKnowledgeBaseArticle(_ articleId: String) {
-        invokePylonCommand("showKnowledgeBaseArticle", arguments: ["'\(articleId)'"])
+        invokePylonCommand("showKnowledgeBaseArticle", arguments: [articleId])
     }
 
     public func updateEmailHash(_ emailHash: String?) {
@@ -685,23 +656,30 @@ public class PylonChatView: UIView {
         webView.evaluateJavaScript(script, completionHandler: nil)
     }
 
-    private func invokePylonCommand(_ command: String, arguments: [String] = [], isJsonObject: Bool = false) {
-        let script: String
-        if arguments.isEmpty {
-            script = "if(window.Pylon){ window.Pylon('\(command)'); }"
-        } else {
-            // If isJsonObject is true, don't quote the arguments (they're already JSON strings)
-            let formattedArgs = arguments.joined(separator: ", ")
-            script = "if(window.Pylon){ window.Pylon('\(command)', \(formattedArgs)); }"
-        }
-        log("📱 Executing JS: \(script)")
-        executeJavaScript(script)
+    private func invokePylonCommand(_ command: String, arguments: [Any] = []) {
+        let encodedArgs = ([command as Any] + arguments).map { Self.jsonLiteral($0) }
+        executeJavaScript("if(window.Pylon){ window.Pylon(\(encodedArgs.joined(separator: ", "))); }")
     }
 }
 
 // MARK: - WKNavigationDelegate
 
 extension PylonChatView: WKNavigationDelegate {
+    // Keep the top-level page (which holds the PylonNative bridge) on Pylon's origins.
+    public func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard navigationAction.targetFrame?.isMainFrame == true,
+              let url = navigationAction.request.url else {
+            decisionHandler(.allow)
+            return
+        }
+        if isAllowedOrigin(url) {
+            decisionHandler(.allow)
+            return
+        }
+        decisionHandler(.cancel)
+        openExternally(url)
+    }
+
     public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if !isLoaded {
             isLoaded = true
@@ -721,10 +699,28 @@ extension PylonChatView: WKUIDelegate {
     public func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         // Handle window.open() and target="_blank" links
         if let url = navigationAction.request.url {
-            log("📱 Opening external URL: \(url)")
-            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+            openExternally(url)
         }
         return nil
+    }
+}
+
+extension PylonChatView {
+    private func isAllowedOrigin(_ url: URL) -> Bool {
+        return [config.widgetBaseUrl, config.widgetScriptUrl].contains { allowed in
+            guard let allowedURL = URL(string: allowed) else { return false }
+            return url.scheme?.lowercased() == allowedURL.scheme?.lowercased()
+                && url.host?.lowercased() == allowedURL.host?.lowercased()
+                && url.port == allowedURL.port
+        }
+    }
+
+    private func openExternally(_ url: URL) {
+        guard let scheme = url.scheme?.lowercased(), ["http", "https", "mailto", "tel"].contains(scheme) else {
+            log("📱 Blocked link with unsupported scheme: \(url.scheme ?? "none")")
+            return
+        }
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
     }
 }
 
@@ -732,7 +728,8 @@ extension PylonChatView: WKUIDelegate {
 
 extension PylonChatView: WKScriptMessageHandler {
     public func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any],
+        guard message.frameInfo.isMainFrame,
+              let body = message.body as? [String: Any],
               let type = body["type"] as? String else {
             return
         }

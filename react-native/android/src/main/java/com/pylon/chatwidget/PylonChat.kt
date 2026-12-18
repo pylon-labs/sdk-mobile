@@ -11,9 +11,9 @@ import android.util.AttributeSet
 import android.util.Log
 import android.view.MotionEvent
 import android.view.View
+import android.content.ActivityNotFoundException
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
-import android.webkit.JsResult
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -25,7 +25,12 @@ import android.widget.FrameLayout
 import androidx.core.net.toUri
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import org.json.JSONException
 import org.json.JSONObject
+import java.security.MessageDigest
+import java.util.UUID
 
 /**
  * Custom WebView widget for Pylon Chat
@@ -128,6 +133,8 @@ class PylonChat : FrameLayout {
     private var hasStartedLoading = false
     private var isLoaded = false
     private var isChatWindowOpen = false
+    // Shared only with the main frame's inline script so the legacy bridge can reject calls from iframes.
+    private var legacyBridgeToken = UUID.randomUUID().toString()
     private var insetsHost: View? = null
 
     private val interactiveBounds = InteractiveElementId.entries
@@ -237,17 +244,17 @@ class PylonChat : FrameLayout {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
-            allowFileAccess = true
-            allowContentAccess = true
+            allowFileAccess = false
+            allowContentAccess = false
             setLayerType(View.LAYER_TYPE_HARDWARE, null)
             useWideViewPort = true
             loadWithOverviewMode = true
             cacheMode = WebSettings.LOAD_DEFAULT
-            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             javaScriptCanOpenWindowsAutomatically = true
             setSupportMultipleWindows(true)
-            allowFileAccessFromFileURLs = true
-            allowUniversalAccessFromFileURLs = true
+            allowFileAccessFromFileURLs = false
+            allowUniversalAccessFromFileURLs = false
             mediaPlaybackRequiresUserGesture = false
             setSupportZoom(false)
             builtInZoomControls = false
@@ -257,9 +264,22 @@ class PylonChat : FrameLayout {
         webView.setBackgroundColor(Color.TRANSPARENT)
 
         webView.webViewClient = object : WebViewClient() {
+            // Keep the top-level page (which holds the PylonNative bridge) on Pylon's origins.
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                if (request == null) {
+                    return true
+                }
+                val uri = request.url
+                if (!request.isForMainFrame || isAllowedOrigin(uri)) {
+                    return false
+                }
+                openExternally(uri)
+                return true
+            }
+
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                Log.d(TAG, "Page finished loading: $url")
+                log("Page finished loading")
 
                 if (!isLoaded) {
                     isLoaded = true
@@ -271,7 +291,7 @@ class PylonChat : FrameLayout {
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 super.onReceivedError(view, request, error)
                 val errorMsg = error?.description?.toString() ?: "Unknown error"
-                Log.e(TAG, "WebView Error: $errorMsg")
+                log("WebView Error: $errorMsg")
                 listener?.onPylonError(errorMsg)
             }
         }
@@ -287,21 +307,12 @@ class PylonChat : FrameLayout {
                 return true
             }
 
-            override fun onJsAlert(view: WebView?, url: String?, message: String?, result: JsResult?): Boolean {
-                Log.e(TAG, "Alert: $message from $url")
-                return super.onJsAlert(view, url, message, result)
-            }
-
             override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
                 val href = view?.handler?.obtainMessage()
                 view?.requestFocusNodeHref(href)
 
-                href?.let {
-                    val url = it.data.getString("url")
-                    if (!url.isNullOrEmpty()) {
-                        val intent = Intent(Intent.ACTION_VIEW, url.toUri())
-                        context.startActivity(intent)
-                    }
+                href?.data?.getString("url")?.takeIf { it.isNotEmpty() }?.let {
+                    openExternally(it.toUri())
                 }
 
                 return true
@@ -336,8 +347,7 @@ class PylonChat : FrameLayout {
                     } else {
                         chooserIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         context.startActivity(chooserIntent)
-                        Log.w(
-                            TAG,
+                        log(
                             "File chooser launched from non-Activity context. " +
                                 "Developers should call PylonChat.handleFileChooserResult() " +
                                 "from their Activity's onActivityResult or use ActivityResultLauncher"
@@ -346,7 +356,7 @@ class PylonChat : FrameLayout {
                     }
                     true
                 } catch (e: Exception) {
-                    Log.e(TAG, "Cannot open file chooser", e)
+                    log("Cannot open file chooser: ${e.message}")
                     filePathCallback?.onReceiveValue(null)
                     activeFilePathCallback = null
                     false
@@ -354,29 +364,136 @@ class PylonChat : FrameLayout {
             }
         }
 
-        webView.addJavascriptInterface(PylonJSInterface(), "PylonNative")
+        attachBridge()
+    }
+
+    // Exposes window.PylonNative only to the main frame on Pylon's origins.
+    private fun attachBridge() {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
+            // Older WebViews expose this interface to every frame, so messages must carry the main frame's token.
+            webView.addJavascriptInterface(LegacyBridge(), "PylonNative")
+            return
+        }
+        val allowedOriginRules = listOf(config.widgetBaseUrl, config.widgetScriptUrl)
+            .map { it.toUri() }
+            .filter { !it.scheme.isNullOrEmpty() && !it.host.isNullOrEmpty() }
+            .map { uri -> "${uri.scheme}://${uri.host}" + if (uri.port != -1) ":${uri.port}" else "" }
+            .toSet()
+        try {
+            WebViewCompat.addWebMessageListener(webView, "PylonNative", allowedOriginRules) { _, message, _, isMainFrame, _ ->
+                if (isMainFrame) {
+                    message.data?.let { data -> parseBridgeMessage(data)?.let { handleBridgeMessage(it) } }
+                }
+            }
+        } catch (e: IllegalArgumentException) {
+            log("Invalid bridge origin rules: ${e.message}")
+        }
+    }
+
+    private inner class LegacyBridge {
+        @JavascriptInterface
+        fun postMessage(data: String) {
+            post {
+                val pageUrl = webView.url ?: return@post
+                val message = parseBridgeMessage(data) ?: return@post
+                val token = message.optString("bridgeToken").toByteArray()
+                if (isAllowedOrigin(pageUrl.toUri()) && MessageDigest.isEqual(token, legacyBridgeToken.toByteArray())) {
+                    handleBridgeMessage(message)
+                }
+            }
+        }
+    }
+
+    private fun parseBridgeMessage(data: String): JSONObject? {
+        return try {
+            JSONObject(data)
+        } catch (e: JSONException) {
+            log("Ignoring malformed bridge message")
+            null
+        }
+    }
+
+    private fun handleBridgeMessage(message: JSONObject) {
+        when (message.optString("type")) {
+            "log" -> log(message.optString("message"))
+            "onInitialized" -> listener?.onPylonInitialized()
+            "onReady" -> listener?.onPylonReady()
+            "onChatWindowOpened" -> {
+                isChatWindowOpen = true
+                listener?.onChatOpened()
+            }
+            "onChatWindowClosed" -> {
+                isChatWindowOpen = false
+                listener?.onChatClosed()
+            }
+            "onInteractiveElementUpdate" -> {
+                val selector = message.optString("selector")
+                log("Finding interactive bounds for: $selector")
+                findInteractiveElementPosition(selector)
+            }
+            "updateInteractiveBounds" -> {
+                val selector = message.optString("selector")
+                val left = message.optDouble("left", 0.0).toFloat()
+                val top = message.optDouble("top", 0.0).toFloat()
+                val right = message.optDouble("right", 0.0).toFloat()
+                val bottom = message.optDouble("bottom", 0.0).toFloat()
+                log("Updating interactive bounds for: $selector ($left, $top) - ($right, $bottom)")
+                interactiveBounds[selector]?.set(left.toInt(), top.toInt(), right.toInt(), bottom.toInt())
+                listener?.onInteractiveBoundsChanged(selector, left, top, right, bottom)
+                if (config.debugMode) {
+                    debugOverlay.bounds = interactiveBounds
+                }
+            }
+            "onUnreadCountChanged" -> listener?.onUnreadCountChanged(message.optInt("unreadCount", 0))
+            else -> log("Ignoring unknown bridge message")
+        }
+    }
+
+    private fun isAllowedOrigin(uri: Uri): Boolean {
+        val allowedOrigins = listOf(config.widgetBaseUrl, config.widgetScriptUrl).map { it.toUri() }
+        return allowedOrigins.any { allowed ->
+            uri.scheme.equals(allowed.scheme, ignoreCase = true) &&
+                uri.host.equals(allowed.host, ignoreCase = true) &&
+                uri.port == allowed.port
+        }
+    }
+
+    private fun openExternally(uri: Uri) {
+        val scheme = uri.scheme?.lowercase()
+        if (scheme !in setOf("http", "https", "mailto", "tel")) {
+            log("Blocked link with unsupported scheme: $scheme")
+            return
+        }
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+        } catch (e: ActivityNotFoundException) {
+            log("No activity to open link: ${e.message}")
+        }
+    }
+
+    private fun log(message: String) {
+        if (config.enableLogging) {
+            Log.d(TAG, message)
+        }
     }
 
     private fun findInteractiveElementPosition(selector: String) {
         val jsCode = """
             javascript:(function() {
-                var element = document.querySelector('[id="$selector"]');
+                var selector = ${jsString(selector)};
+                var element = document.getElementById(selector);
                 var dpr = window.devicePixelRatio || 1;
                 var rect = element ? element.getBoundingClientRect() : null;
                 
-                if (rect !== null && rect.width > 0) {
-                    window.PylonNative.updateInteractiveBounds(
-                        "$selector",
-                        rect.left * dpr,
-                        rect.top * dpr,
-                        rect.right * dpr,
-                        rect.bottom * dpr
-                    );
-                } else {
-                    window.PylonNative.updateInteractiveBounds(
-                        "$selector", 0, 0, 0, 0
-                    );
-                }
+                var visible = rect !== null && rect.width > 0;
+                window.pylonNativePost({
+                    type: 'updateInteractiveBounds',
+                    selector: selector,
+                    left: visible ? rect.left * dpr : 0,
+                    top: visible ? rect.top * dpr : 0,
+                    right: visible ? rect.right * dpr : 0,
+                    bottom: visible ? rect.bottom * dpr : 0
+                });
             })();
         """.trimIndent()
 
@@ -398,6 +515,7 @@ class PylonChat : FrameLayout {
 
         if (hasStartedLoading) return
 
+        legacyBridgeToken = UUID.randomUUID().toString()
         val html = generateHtml(config, user)
         hasStartedLoading = true
         webView.loadDataWithBaseURL(
@@ -405,7 +523,7 @@ class PylonChat : FrameLayout {
             html,
             "text/html",
             "UTF-8",
-            null
+            config.widgetBaseUrl
         )
     }
 
@@ -421,41 +539,37 @@ class PylonChat : FrameLayout {
 
                 if (window.Pylon) {
                     window.Pylon('onShow', function() {
-                        window.PylonNative.onChatWindowOpened();
+                        window.pylonNativePost({ type: 'onChatWindowOpened' });
                     });
 
                     window.Pylon('onHide', function() {
-                        window.PylonNative.onChatWindowClosed();
+                        window.pylonNativePost({ type: 'onChatWindowClosed' });
                     });
 
                     window.Pylon('onShowChatBubble', function() {
-                        window.PylonNative.onInteractiveElementUpdate('${InteractiveElementId.FAB.selector}');
-                        window.PylonNative.onInteractiveElementUpdate('${InteractiveElementId.MESSAGE.selector}');
+                        window.pylonNativePost({ type: 'onInteractiveElementUpdate', selector: ${jsString(InteractiveElementId.FAB.selector)} });
+                        window.pylonNativePost({ type: 'onInteractiveElementUpdate', selector: ${jsString(InteractiveElementId.MESSAGE.selector)} });
                     });
 
                     window.Pylon('onHideChatBubble', function() {
-                        window.PylonNative.onInteractiveElementUpdate('${InteractiveElementId.FAB.selector}');
-                        window.PylonNative.onInteractiveElementUpdate('${InteractiveElementId.MESSAGE.selector}');
+                        window.pylonNativePost({ type: 'onInteractiveElementUpdate', selector: ${jsString(InteractiveElementId.FAB.selector)} });
+                        window.pylonNativePost({ type: 'onInteractiveElementUpdate', selector: ${jsString(InteractiveElementId.MESSAGE.selector)} });
                     });
 
                     window.Pylon('onPopupSurveyVisibilityChange', function(isShowing) {
-                        window.PylonNative.onInteractiveElementUpdate('${InteractiveElementId.SURVEY.selector}');
+                        window.pylonNativePost({ type: 'onInteractiveElementUpdate', selector: ${jsString(InteractiveElementId.SURVEY.selector)} });
                     });
 
                     window.Pylon('onPopupMessageVisibilityChange', function(isShowing) {
-                        window.PylonNative.onInteractiveElementUpdate('${InteractiveElementId.MESSAGE.selector}');
+                        window.pylonNativePost({ type: 'onInteractiveElementUpdate', selector: ${jsString(InteractiveElementId.MESSAGE.selector)} });
                     });
 
                     window.Pylon('onChangeUnreadMessagesCount', function(unreadCount) {
-                        window.PylonNative.onUnreadCountChanged(unreadCount);
+                        window.pylonNativePost({ type: 'onUnreadCountChanged', unreadCount: unreadCount });
                     });
                 }
 
-                if (window.PylonNative) {
-                    window.PylonNative.onInitialized();
-                }
-
-                console.log('Pylon initialized with user:', window.pylon.chat_settings);
+                window.pylonNativePost({ type: 'onInitialized' });
             })();
         """.trimIndent()
 
@@ -489,7 +603,7 @@ class PylonChat : FrameLayout {
     }
 
     fun showNewMessage(message: String, isHtml: Boolean = false) {
-        val messageArg = JSONObject.quote(message)
+        val messageArg = jsString(message)
         if (isHtml) {
             invokePylonCommand("showNewMessage", messageArg, "{ isHtml: true }")
         } else {
@@ -498,12 +612,12 @@ class PylonChat : FrameLayout {
     }
 
     fun showTicketForm(ticketFormSlug: String) {
-        val slugArg = JSONObject.quote(ticketFormSlug)
+        val slugArg = jsString(ticketFormSlug)
         invokePylonCommand("showTicketForm", slugArg)
     }
 
     fun showKnowledgeBaseArticle(articleId: String) {
-        val idArg = JSONObject.quote(articleId)
+        val idArg = jsString(articleId)
         invokePylonCommand("showKnowledgeBaseArticle", idArg)
     }
     
@@ -512,7 +626,7 @@ class PylonChat : FrameLayout {
         // Used by React Native's Android proxy-based touch pass-through system.
         val jsCode = """
             (function() {
-                var element = document.getElementById('$selector');
+                var element = document.getElementById(${jsString(selector)});
                 if (element && element.click) {
                     element.click();
                 }
@@ -569,26 +683,26 @@ class PylonChat : FrameLayout {
     }
 
     private fun invokePylonCommand(command: String, vararg arguments: String) {
-        val joinedArgs = arguments.joinToString(separator = ", ")
-        val script = if (joinedArgs.isEmpty()) {
-            "javascript:if(window.Pylon){ window.Pylon('$command'); }"
-        } else {
-            "javascript:if(window.Pylon){ window.Pylon('$command', $joinedArgs); }"
-        }
+        val allArgs = listOf(jsString(command)) + arguments
+        val script = "javascript:if(window.Pylon){ window.Pylon(${allArgs.joinToString(separator = ", ")}); }"
         webView.evaluateJavascript(script, null)
     }
 
     private fun Map<String, Any?>.toJsonString(): String {
         val json = JSONObject()
         for ((key, value) in this) {
-            if (value == null) {
-                json.put(key, JSONObject.NULL)
-            } else {
-                json.put(key, value)
-            }
+            json.put(key, JSONObject.wrap(value) ?: value?.toString() ?: JSONObject.NULL)
         }
-        return json.toString()
+        return json.toString().forInlineScript()
     }
+
+    private fun jsString(value: String): String = JSONObject.quote(value).forInlineScript()
+
+    /** Escapes characters that could end an inline `<script>` block or a JS string literal. */
+    private fun String.forInlineScript(): String = this
+        .replace("<", "\\u003c")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
 
     private fun generateHtml(config: PylonConfig, user: PylonUser?): String {
 
@@ -628,12 +742,20 @@ class PylonChat : FrameLayout {
             </head>
             <body>
                 <script>
+                    (function() {
+                        var bridgeToken = ${jsString(legacyBridgeToken)};
+                        window.pylonNativePost = function(message) {
+                            if (window.PylonNative) {
+                                message.bridgeToken = bridgeToken;
+                                window.PylonNative.postMessage(JSON.stringify(message));
+                            }
+                        };
+                    })();
                     if (!window.pylon) {
                         window.pylon = {};
                     }
                     window.pylon.debug = ${config.debugMode};
                     window.pylon.chat_settings = $chatSettings;
-                    console.log("Pylon initialized with:", window.pylon.chat_settings);
                 </script>
                 <script>
                     (function(){
@@ -647,7 +769,7 @@ class PylonChat : FrameLayout {
                             var e=t.createElement("script");
                             e.setAttribute("type","text/javascript");
                             e.setAttribute("async","true");
-                            e.setAttribute("src","${config.widgetScriptUrl}");
+                            e.setAttribute("src",${jsString(config.widgetScriptUrl)});
                             var n=t.getElementsByTagName("script")[0];
                             n.parentNode.insertBefore(e,n)
                         };
@@ -657,9 +779,7 @@ class PylonChat : FrameLayout {
                 </script>
                 <script>
                     window.pylonReady = function() {
-                        if (window.PylonNative) {
-                            window.PylonNative.onReady();
-                        }
+                        window.pylonNativePost({ type: 'onReady' });
                     };
                     if (window.Pylon) {
                         window.pylonReady();
@@ -671,96 +791,17 @@ class PylonChat : FrameLayout {
     }
 
     private fun buildChatSettings(config: PylonConfig, user: PylonUser?): String {
-        val fields = mutableListOf("app_id: '${escapeJavaScriptString(config.appId)}'")
-        config.primaryColor?.let { fields += "primary_color: '${escapeJavaScriptString(it)}'" }
+        val settings = JSONObject()
+        settings.put("app_id", config.appId)
+        config.primaryColor?.let { settings.put("primary_color", it) }
         if (user != null) {
-            fields += "email: '${escapeJavaScriptString(user.email)}'"
-            fields += "name: '${escapeJavaScriptString(user.name)}'"
-            user.avatarUrl?.let { fields += "avatar_url: '${escapeJavaScriptString(it)}'" }
-            user.emailHash?.let { fields += "email_hash: '${escapeJavaScriptString(it)}'" }
-            user.accountId?.let { fields += "account_id: '${escapeJavaScriptString(it)}'" }
-            user.accountExternalId?.let { fields += "account_external_id: '${escapeJavaScriptString(it)}'" }
+            settings.put("email", user.email)
+            settings.put("name", user.name)
+            user.avatarUrl?.let { settings.put("avatar_url", it) }
+            user.emailHash?.let { settings.put("email_hash", it) }
+            user.accountId?.let { settings.put("account_id", it) }
+            user.accountExternalId?.let { settings.put("account_external_id", it) }
         }
-
-        val joined = fields.joinToString(
-            separator = ",\n                        ",
-            prefix = "{\n                        ",
-            postfix = "\n                    }"
-        )
-        return joined
-    }
-    
-    private fun escapeJavaScriptString(string: String): String {
-        return string
-            .replace("\\", "\\\\")
-            .replace("'", "\\'")
-            .replace("\"", "\\\"")
-            .replace("\n", "\\n")
-            .replace("\r", "\\r")
-            .replace("\t", "\\t")
-    }
-
-
-    inner class PylonJSInterface {
-        @JavascriptInterface
-        fun log(value: String) {
-            post { Log.d(TAG, value) }
-        }
-
-        @JavascriptInterface
-        fun onInitialized() {
-            post { listener?.onPylonInitialized() }
-        }
-
-        @JavascriptInterface
-        fun onReady() {
-            post { listener?.onPylonReady() }
-        }
-
-        @JavascriptInterface
-        fun onChatWindowOpened() {
-            post {
-                isChatWindowOpen = true
-                listener?.onChatOpened()
-            }
-        }
-
-        @JavascriptInterface
-        fun onChatWindowClosed() {
-            post {
-                isChatWindowOpen = false
-                listener?.onChatClosed()
-            }
-        }
-
-        @JavascriptInterface
-        fun onInteractiveElementUpdate(selector: String) {
-            post {
-                log("Finding interactive bounds for: $selector")
-                findInteractiveElementPosition(selector)
-            }
-        }
-
-        @JavascriptInterface
-        fun updateInteractiveBounds(selector: String, left: Float, top: Float, right: Float, bottom: Float) {
-            post {
-                log("Updating interactive bounds for: $selector ($left, $top) - ($right, $bottom)")
-                interactiveBounds[selector]?.set(left.toInt(), top.toInt(), right.toInt(), bottom.toInt())
-                
-                // Notify listener about bounds change
-                listener?.onInteractiveBoundsChanged(selector, left, top, right, bottom)
-                
-                if (config.debugMode) {
-                    debugOverlay.bounds = interactiveBounds
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun onUnreadCountChanged(unreadCount: Double) {
-            post {
-                listener?.onUnreadCountChanged(unreadCount.toInt())
-            }
-        }
+        return settings.toString().forInlineScript()
     }
 }

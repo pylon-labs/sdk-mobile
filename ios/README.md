@@ -167,7 +167,7 @@ Pylon.shared.initialize(appId: "YOUR_APP_ID")
 // With optional configuration
 Pylon.shared.initialize(
     appId: "YOUR_APP_ID",
-    enableLogging: true,   // Enable debug logs (default: true)
+    enableLogging: true,   // Enable debug logs (default: false)
     debugMode: false       // Show debug overlay (default: false)
     // widgetBaseUrl: "http://localhost:0001"  // likely do not need this
 )

@@ -183,7 +183,7 @@ Pylon.initialize(
     context,
     appId = "YOUR_APP_ID"
 ) {
-    enableLogging = true   // Enable debug logs (default: true)
+    enableLogging = true   // Enable debug logs (default: false)
     debugMode = false      // Show debug overlay (default: false)
 
     // widgetBaseUrl = "http://10.0.2.2:9002" // likely do not need this

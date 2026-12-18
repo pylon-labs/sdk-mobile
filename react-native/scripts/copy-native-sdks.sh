@@ -12,6 +12,7 @@ echo "📦 Copying native SDK files..."
 echo "  → Copying iOS SDK..."
 mkdir -p "$RN_DIR/ios/PylonChat"
 cp -f "$RN_DIR/../ios/PylonChat/PylonChat.swift" "$RN_DIR/ios/PylonChat/"
+cp -f "$RN_DIR/../ios/PylonChat/PrivacyInfo.xcprivacy" "$RN_DIR/ios/PylonChat/"
 
 # Copy Android SDK
 echo "  → Copying Android SDK..."

@@ -43,7 +43,7 @@ class RNPylonChatView(context: Context) : FrameLayout(context) {
             updateConfig()
         }
     
-    var enableLogging: Boolean = true
+    var enableLogging: Boolean = false
         set(value) {
             field = value
             updateConfig()

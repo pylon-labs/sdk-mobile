@@ -33,7 +33,7 @@ import WebKit
         didSet { updateConfig() }
     }
 
-    @objc public var enableLogging: Bool = true {
+    @objc public var enableLogging: Bool = false {
         didSet { updateConfig() }
     }
 
